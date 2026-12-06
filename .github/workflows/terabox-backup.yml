@@ -2,6 +2,17 @@ name: CoreShield - TeraBox Backup
 
 on:
   workflow_dispatch:
+    inputs:
+      request_id:
+        description: Telegram request identifier (leave blank for direct execution)
+        required: false
+        default: ''
+        type: string
+      temporary_message_id:
+        description: Telegram acknowledgement identifier
+        required: false
+        default: ''
+        type: string
 
 permissions: {}
 
@@ -16,7 +27,15 @@ jobs:
     timeout-minutes: 90
 
     steps:
+      - name: Record start time
+        id: timing
+        shell: bash
+        run: |
+          echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
+          echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
       - name: Validate encryption configuration
+        id: config
         env:
           BACKUP_AGE_RECIPIENT: ${{ vars.BACKUP_AGE_RECIPIENT }}
         shell: bash
@@ -28,6 +47,7 @@ jobs:
           fi
 
       - name: Prepare encryption tool
+        id: encryption
         shell: bash
         run: |
           set -euo pipefail
@@ -36,6 +56,7 @@ jobs:
           git lfs version
 
       - name: Fetch private core and run backup
+        id: core
         env:
           GH_TOKEN: ${{ secrets.BACKUP_TOKEN }}
           BACKUP_AGE_RECIPIENT: ${{ vars.BACKUP_AGE_RECIPIENT }}
@@ -60,6 +81,7 @@ jobs:
         run: npm install --no-save --ignore-scripts terabox-upload-tool@1.4.1 terabox-api@2.9.5
 
       - name: Upload encrypted backup to TeraBox
+        id: upload
         env:
           TERABOX_SESSION_B64: ${{ secrets.TERABOX_SESSION_B64 }}
           TERABOX_APP_ID: ${{ secrets.TERABOX_APP_ID }}
@@ -76,3 +98,64 @@ jobs:
         shell: bash
         run: |
           rm -rf -- "$RUNNER_TEMP"/coreshield.* "$RUNNER_TEMP/coreshield-output" "$RUNNER_TEMP/coreshield-core" "$RUNNER_TEMP/coreshield-core-clone.log" "$RUNNER_TEMP/coreshield-terabox-private.log"
+
+      - name: Deliver authenticated backup callback
+        if: always()
+        env:
+          CALLBACK_SECRET: ${{ secrets.CALLBACK_SECRET }}
+          REQUEST_ID: ${{ inputs.request_id }}
+          BACKUP_TYPE: ${{ github.event_name == 'schedule' && 'automatic' || 'manual' }}
+          START_EPOCH: ${{ steps.timing.outputs.epoch }}
+          STARTED_AT: ${{ steps.timing.outputs.started_at }}
+          CONFIG_OUTCOME: ${{ steps.config.outcome }}
+          ENCRYPTION_OUTCOME: ${{ steps.encryption.outcome }}
+          CORE_OUTCOME: ${{ steps.core.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+          FAILURE_STAGE: ${{ steps.upload.outputs.failure_stage }}
+          REMOTE_PATH: ${{ steps.upload.outputs.remote_path }}
+          SIZE_BYTES: ${{ steps.upload.outputs.size_bytes }}
+          REPOSITORY_COUNT: ${{ steps.upload.outputs.repository_count }}
+          RETENTION_STATUS: ${{ steps.upload.outputs.retention_status }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, re, datetime, urllib.request, time
+          e = os.environ
+          if e.get('REQUEST_ID') and not re.fullmatch(r'tg-\d{1,20}', e['REQUEST_ID']):
+              raise SystemExit('Invalid request identifier')
+          result = 'failure'
+          stage = 'unknown'
+          if e.get('UPLOAD_OUTCOME') == 'success':
+              result = 'warning' if e.get('RETENTION_STATUS') == 'WARNING' else 'success'
+              stage = 'retention' if result == 'warning' else 'unknown'
+          elif e.get('CONFIG_OUTCOME') == 'failure':
+              stage = 'configuration'
+          elif e.get('ENCRYPTION_OUTCOME') == 'failure':
+              stage = 'encryption'
+          elif e.get('CORE_OUTCOME') == 'failure':
+              stage = 'clone'
+          elif e.get('UPLOAD_OUTCOME') == 'failure':
+              stage = e.get('FAILURE_STAGE') or 'upload'
+          def number(key):
+              s = e.get(key, '')
+              return int(s) if s.isdigit() else None
+          start = number('START_EPOCH')
+          data = dict(kind='backup', request_id=e.get('REQUEST_ID') or None,
+              run_id=e['GITHUB_RUN_ID'], run_attempt=int(e['GITHUB_RUN_ATTEMPT']),
+              backup_type=e['BACKUP_TYPE'], state=result, stage=stage,
+              started_at=e.get('STARTED_AT') or None,
+              completed_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              repository_count=number('REPOSITORY_COUNT'), size_bytes=number('SIZE_BYTES'),
+              duration_seconds=max(0,int(time.time())-start) if start is not None else None,
+              remote_path=e.get('REMOTE_PATH') or None, retention_status=e.get('RETENTION_STATUS') or None)
+          try:
+              req = urllib.request.Request('https://coreshield-bot.f8s79jzkbk.workers.dev/callback',
+                  data=json.dumps(data).encode(), headers={'Content-Type':'application/json',
+                  'X-CoreShield-Secret':e['CALLBACK_SECRET']}, method='POST')
+              with urllib.request.urlopen(req, timeout=90) as resp:
+                  if not json.load(resp).get('ok'):
+                      raise ValueError('callback rejected')
+          except Exception:
+              raise SystemExit('::error::Backup result callback could not be confirmed; check the upload step before retrying.')
+          print('BACKUP_CALLBACK=OK')
+          PY
