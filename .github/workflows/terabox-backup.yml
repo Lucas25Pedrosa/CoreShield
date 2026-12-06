@@ -58,6 +58,9 @@ jobs:
       - name: Fetch private core and run backup
         id: core
         env:
+          CALLBACK_SECRET: ${{ secrets.CALLBACK_SECRET }}
+          REQUEST_ID: ${{ inputs.request_id }}
+          START_EPOCH: ${{ steps.timing.outputs.epoch }}
           GH_TOKEN: ${{ secrets.BACKUP_TOKEN }}
           BACKUP_AGE_RECIPIENT: ${{ vars.BACKUP_AGE_RECIPIENT }}
           GIT_TERMINAL_PROMPT: "0"
@@ -69,7 +72,7 @@ jobs:
           gh auth setup-git --hostname github.com
           core="$RUNNER_TEMP/coreshield-core"
           git clone --quiet --depth 1 --branch main https://github.com/Lucas25Pedrosa/CoreShield-Core.git "$core" > "$RUNNER_TEMP/coreshield-core-clone.log" 2>&1 || { echo "::error::Falha ao obter CoreShield-Core."; exit 1; }
-          bash "$core/scripts/manual-backup.sh"
+          env -u CALLBACK_SECRET bash "$core/scripts/manual-backup.sh" | env -u GH_TOKEN -u BACKUP_AGE_RECIPIENT python3 "$core/scripts/progress.py"
 
       - name: Prepare Node.js
         uses: actions/setup-node@v6
@@ -83,6 +86,9 @@ jobs:
       - name: Upload encrypted backup to TeraBox
         id: upload
         env:
+          CALLBACK_SECRET: ${{ secrets.CALLBACK_SECRET }}
+          REQUEST_ID: ${{ inputs.request_id }}
+          START_EPOCH: ${{ steps.timing.outputs.epoch }}
           TERABOX_SESSION_B64: ${{ secrets.TERABOX_SESSION_B64 }}
           TERABOX_APP_ID: ${{ secrets.TERABOX_APP_ID }}
         shell: bash
@@ -91,7 +97,7 @@ jobs:
           umask 077
           log="$RUNNER_TEMP/coreshield-terabox-private.log"
           trap 'rm -f -- "$log"' EXIT
-          node "$RUNNER_TEMP/coreshield-core/scripts/terabox-backup.mjs" 3>&1 >"$log" 2>&1
+          env -u CALLBACK_SECRET node "$RUNNER_TEMP/coreshield-core/scripts/terabox-backup.mjs" 3>&1 >"$log" 2>&1 | env -u TERABOX_SESSION_B64 -u TERABOX_APP_ID python3 "$RUNNER_TEMP/coreshield-core/scripts/progress.py"
 
       - name: Remove temporary data
         if: always()
