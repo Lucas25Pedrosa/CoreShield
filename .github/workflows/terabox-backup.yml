@@ -1,0 +1,78 @@
+name: CoreShield - TeraBox Backup
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: coreshield-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    if: github.repository == 'Lucas25Pedrosa/CoreShield' && github.ref == 'refs/heads/main' && github.actor == 'Lucas25Pedrosa'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Validate encryption configuration
+        env:
+          BACKUP_AGE_RECIPIENT: ${{ vars.BACKUP_AGE_RECIPIENT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$BACKUP_AGE_RECIPIENT" =~ ^age1[a-z0-9]+$ && "$BACKUP_AGE_RECIPIENT" != ssh-ed25519\ * ]]; then
+            echo "::error::Configure BACKUP_AGE_RECIPIENT com uma chave pública age ou SSH Ed25519."
+            exit 1
+          fi
+
+      - name: Prepare encryption tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          GOBIN="$RUNNER_TEMP/coreshield-bin" go install filippo.io/age/cmd/age@v1.4.0
+          echo "$RUNNER_TEMP/coreshield-bin" >> "$GITHUB_PATH"
+          git lfs version
+
+      - name: Fetch private core and run backup
+        env:
+          GH_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          BACKUP_AGE_RECIPIENT: ${{ vars.BACKUP_AGE_RECIPIENT }}
+          GIT_TERMINAL_PROMPT: "0"
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -n "${GH_TOKEN:-}" ]] || { echo "::error::BACKUP_TOKEN ausente."; exit 1; }
+          gh auth setup-git --hostname github.com
+          core="$RUNNER_TEMP/coreshield-core"
+          git clone --quiet --depth 1 --branch main https://github.com/Lucas25Pedrosa/CoreShield-Core.git "$core" > "$RUNNER_TEMP/coreshield-core-clone.log" 2>&1 || { echo "::error::Falha ao obter CoreShield-Core."; exit 1; }
+          bash "$core/scripts/manual-backup.sh"
+
+      - name: Prepare Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Install TeraBox clients
+        working-directory: ${{ runner.temp }}/coreshield-core
+        run: npm install --no-save --ignore-scripts terabox-upload-tool@1.4.1 terabox-api@2.9.5
+
+      - name: Upload encrypted backup to TeraBox
+        env:
+          TERABOX_SESSION_B64: ${{ secrets.TERABOX_SESSION_B64 }}
+          TERABOX_APP_ID: ${{ secrets.TERABOX_APP_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          log="$RUNNER_TEMP/coreshield-terabox-private.log"
+          trap 'rm -f -- "$log"' EXIT
+          node "$RUNNER_TEMP/coreshield-core/scripts/terabox-backup.mjs" 3>&1 >"$log" 2>&1
+
+      - name: Remove temporary data
+        if: always()
+        shell: bash
+        run: |
+          rm -rf -- "$RUNNER_TEMP"/coreshield.* "$RUNNER_TEMP/coreshield-output" "$RUNNER_TEMP/coreshield-core" "$RUNNER_TEMP/coreshield-core-clone.log" "$RUNNER_TEMP/coreshield-terabox-private.log"
