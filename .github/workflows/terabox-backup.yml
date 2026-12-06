@@ -1,6 +1,9 @@
 name: CoreShield - TeraBox Backup
 
 on:
+  schedule:
+    # 03:30 America/Fortaleza (UTC-03:00)
+    - cron: '30 6 * * *'
   workflow_dispatch:
     inputs:
       request_id:
@@ -22,7 +25,7 @@ concurrency:
 
 jobs:
   backup:
-    if: github.repository == 'Lucas25Pedrosa/CoreShield' && github.ref == 'refs/heads/main' && github.actor == 'Lucas25Pedrosa'
+    if: github.repository == 'Lucas25Pedrosa/CoreShield' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.actor == 'Lucas25Pedrosa')
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -58,6 +61,7 @@ jobs:
       - name: Fetch private core and run backup
         id: core
         env:
+          BACKUP_TYPE: ${{ github.event_name == 'schedule' && 'automatic' || 'manual' }}
           CALLBACK_SECRET: ${{ secrets.CALLBACK_SECRET }}
           REQUEST_ID: ${{ inputs.request_id }}
           START_EPOCH: ${{ steps.timing.outputs.epoch }}
