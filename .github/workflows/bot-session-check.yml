@@ -61,10 +61,12 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          import os, json, re, datetime, urllib.request
+          import os, json, re, datetime, urllib.request, urllib.error
           e = os.environ
           if not re.fullmatch(r'tg-\d{1,20}', e['REQUEST_ID']):
               raise SystemExit('Invalid request identifier')
+          if not e.get('CALLBACK_SECRET'):
+              raise SystemExit('::error::CALLBACK_SECRET missing in CoreShield')
           state = e.get('SESSION_STATE')
           if e.get('SESSION_OUTCOME') != 'success' or state not in ('valid','invalid','error'):
               state = 'error'
@@ -77,8 +79,12 @@ jobs:
               with urllib.request.urlopen(req, timeout=90) as resp:
                   if not json.load(resp).get('ok'):
                       raise ValueError('callback rejected')
+          except urllib.error.HTTPError as exc:
+              raise SystemExit(f'::error::Status callback HTTP {exc.code}')
+          except urllib.error.URLError:
+              raise SystemExit('::error::Status callback connection failed')
           except Exception:
-              raise SystemExit('::error::Status callback could not be confirmed')
+              raise SystemExit('::error::Status callback response could not be confirmed')
           print('STATUS_CALLBACK=OK')
           PY
 
