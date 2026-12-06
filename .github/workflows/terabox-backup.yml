@@ -119,10 +119,13 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          import os, json, re, datetime, urllib.request, time
+          import os, json, re, datetime, urllib.request, urllib.error, time
           e = os.environ
           if e.get('REQUEST_ID') and not re.fullmatch(r'tg-\d{1,20}', e['REQUEST_ID']):
               raise SystemExit('Invalid request identifier')
+          secret = e.get('CALLBACK_SECRET', '').strip()
+          if not re.fullmatch(r'[0-9a-fA-F]{64}', secret):
+              raise SystemExit('::error::CALLBACK_SECRET must be a 64-character hexadecimal key')
           result = 'failure'
           stage = 'unknown'
           if e.get('UPLOAD_OUTCOME') == 'success':
@@ -151,10 +154,12 @@ jobs:
           try:
               req = urllib.request.Request('https://coreshield-bot.f8s79jzkbk.workers.dev/callback',
                   data=json.dumps(data).encode(), headers={'Content-Type':'application/json',
-                  'X-CoreShield-Secret':e['CALLBACK_SECRET']}, method='POST')
+                  'X-CoreShield-Secret':secret, 'User-Agent':'CoreShield-GitHub-Actions/1.0', 'Accept':'application/json'}, method='POST')
               with urllib.request.urlopen(req, timeout=90) as resp:
                   if not json.load(resp).get('ok'):
                       raise ValueError('callback rejected')
+          except urllib.error.HTTPError as exc:
+              raise SystemExit(f'::error::Backup callback HTTP {exc.code}; check the upload step before retrying.')
           except Exception:
               raise SystemExit('::error::Backup result callback could not be confirmed; check the upload step before retrying.')
           print('BACKUP_CALLBACK=OK')
