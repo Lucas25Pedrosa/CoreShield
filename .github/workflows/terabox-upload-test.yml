@@ -1,0 +1,133 @@
+name: CoreShield - TeraBox Upload Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coreshield-terabox-upload-test
+  cancel-in-progress: false
+
+jobs:
+  test-upload:
+    if: github.actor == 'Lucas25Pedrosa' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Instalar clientes TeraBox
+        run: npm install --no-save --ignore-scripts terabox-upload-tool@1.4.1 terabox-api@2.9.5
+
+      - name: Testar upload e remover somente o arquivo de teste
+        env:
+          TERABOX_SESSION_B64: ${{ secrets.TERABOX_SESSION_B64 }}
+          TERABOX_APP_ID: ${{ secrets.TERABOX_APP_ID }}
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import { randomUUID } from 'node:crypto';
+          import { createRequire } from 'node:module';
+          import { TeraBoxApp } from 'terabox-api';
+          const require = createRequire(import.meta.url);
+          const TeraboxUploader = require('terabox-upload-tool');
+
+          const dir = '/CoreShield';
+          const name = 'CoreShield-upload-test-' + process.env.GITHUB_RUN_ID + '-' + randomUUID() + '.txt';
+          const remotePath = dir + '/' + name;
+          const local = path.join(process.env.RUNNER_TEMP, name);
+          let stage = 'autenticacao';
+          let uploadStarted = false;
+
+          function mask(value) {
+            if (value) console.log('::add-mask::' + value);
+          }
+
+          async function listing(uploader) {
+            const response = await uploader.fetchFileList(dir);
+            if (!response || response.success === false || (response.errno != null && Number(response.errno) !== 0)) {
+              throw new Error('listagem recusada');
+            }
+            const list = response.data?.list ?? response.list;
+            if (!Array.isArray(list)) throw new Error('listagem inesperada');
+            return list;
+          }
+
+          async function findFile(uploader) {
+            return (await listing(uploader)).find(item =>
+              item.server_filename === name || item.name === name);
+          }
+
+          try {
+            const encoded = process.env.TERABOX_SESSION_B64;
+            if (!encoded) throw new Error('secret ausente');
+            const state = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+            delete process.env.TERABOX_SESSION_B64;
+            const cookies = state.cookies || [];
+            const ndus = cookies.find(c => c.name.toLowerCase() === 'ndus')?.value;
+            const browserId = cookies.find(c => c.name.toLowerCase() === 'browserid')?.value;
+            if (!ndus) throw new Error('NDUS ausente');
+            mask(ndus);
+            mask(browserId);
+            const app = new TeraBoxApp(ndus);
+            if (Number((await app.checkLogin())?.errno) !== 0) throw new Error('login recusado');
+            await app.updateAppData();
+            const jsToken = app.data?.jsToken;
+            if (!jsToken) throw new Error('jsToken ausente');
+            mask(jsToken);
+            if (Number((await app.getQuota())?.errno) !== 0) throw new Error('API recusada');
+            console.log('AUTENTICACAO_OK');
+
+            const uploader = new TeraboxUploader({
+              ndus, jsToken, appId: process.env.TERABOX_APP_ID || '250528'
+            });
+
+            stage = 'diretorio';
+            try {
+              await listing(uploader);
+            } catch (_) {
+              try { await uploader.createDirectory(dir); } catch (_) {}
+              await listing(uploader);
+            }
+            console.log('DIRETORIO_OK=' + dir);
+
+            stage = 'upload';
+            if (await findFile(uploader)) throw new Error('arquivo de teste ja existe');
+            fs.writeFileSync(local, 'CoreShield - isolated TeraBox upload test\n' + name + '\n', { mode: 0o600, flag: 'wx' });
+            const size = fs.statSync(local).size;
+            uploadStarted = true;
+            const result = await uploader.uploadFile(local, () => {}, dir);
+            if (result?.success === false || (result?.errno != null && Number(result.errno) !== 0)) {
+              throw new Error('upload recusado');
+            }
+
+            stage = 'validacao remota';
+            const remote = await findFile(uploader);
+            if (!remote) throw new Error('arquivo nao encontrado');
+            if (remote.path && remote.path !== remotePath) throw new Error('caminho inesperado');
+            if (Number(remote.size ?? remote.server_size ?? -1) !== size) throw new Error('tamanho divergente');
+            console.log('UPLOAD_OK=' + remotePath);
+            console.log('TAMANHO_REMOTO_OK=' + size + ' bytes');
+
+            stage = 'exclusao do arquivo de teste';
+            const deletion = await uploader.deleteFiles([remotePath]);
+            if (deletion?.success === false || (deletion?.errno != null && Number(deletion.errno) !== 0)) {
+              throw new Error('exclusao recusada');
+            }
+            if (await findFile(uploader)) throw new Error('arquivo ainda presente');
+            console.log('ARQUIVO_TESTE_REMOVIDO_OK');
+            console.log('TERABOX_UPLOAD_TEST=OK');
+          } catch (_) {
+            console.error('::error::Falha na etapa: ' + stage);
+            if (uploadStarted) console.error('Verifique somente este caminho de teste: ' + remotePath);
+            process.exitCode = 1;
+          } finally {
+            fs.rmSync(local, { force: true });
+          }
+          NODE
