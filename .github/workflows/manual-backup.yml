@@ -22,8 +22,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! "$BACKUP_AGE_RECIPIENT" =~ ^age1[a-z0-9]+$ ]]; then
-            echo "::error::Configure a variável BACKUP_AGE_RECIPIENT com uma chave pública age."
+          if [[ ! "$BACKUP_AGE_RECIPIENT" =~ ^age1[a-z0-9]+$ && "$BACKUP_AGE_RECIPIENT" != ssh-ed25519\ * ]]; then
+            echo "::error::Configure BACKUP_AGE_RECIPIENT com uma chave pública age ou SSH Ed25519."
             exit 1
           fi
 
