@@ -1,0 +1,91 @@
+name: CoreShield - Retention Test
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: coreshield-backup
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.repository == 'Lucas25Pedrosa/CoreShield' && github.ref == 'refs/heads/main' && github.actor == 'Lucas25Pedrosa'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Fetch private core
+        env:
+          GH_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          GIT_TERMINAL_PROMPT: "0"
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          gh auth setup-git --hostname github.com
+          git clone --quiet --depth 1 --branch main https://github.com/Lucas25Pedrosa/CoreShield-Core.git "$RUNNER_TEMP/coreshield-core" > "$RUNNER_TEMP/coreshield-core-clone.log" 2>&1 || { echo "::error::Falha ao obter CoreShield-Core."; exit 1; }
+
+      - name: Install TeraBox API
+        working-directory: ${{ runner.temp }}/coreshield-core
+        run: npm install --no-save --ignore-scripts terabox-api@2.9.5
+
+      - name: Validate retention without deleting anything
+        working-directory: ${{ runner.temp }}/coreshield-core
+        env:
+          TERABOX_SESSION_B64: ${{ secrets.TERABOX_SESSION_B64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          log="$RUNNER_TEMP/coreshield-retention-test.log"
+          trap 'rm -f -- "$log"' EXIT
+          node --input-type=module 3>&1 >"$log" 2>&1 <<'NODE'
+          import fs from 'node:fs';
+          import { TeraBoxApp } from 'terabox-api';
+          import { dayKey, hasPair, listAll, oldestFolder, retention } from './scripts/retention.mjs';
+          const report = msg => fs.writeSync(3, msg + '\n');
+          try {
+            const state = JSON.parse(Buffer.from(process.env.TERABOX_SESSION_B64, 'base64').toString('utf8'));
+            delete process.env.TERABOX_SESSION_B64;
+            const ndus = state.cookies.find(c => c.name.toLowerCase() === 'ndus')?.value;
+            if (!ndus) throw new Error('NDUS ausente');
+            const app = new TeraBoxApp(ndus);
+            if (Number((await app.checkLogin())?.errno) !== 0) throw new Error('login recusado');
+            await app.updateAppData();
+            const folders = await listAll(app, '/CoreShield');
+            report('RETENTION_ROOT_LIST_OK');
+            const dates = folders.filter(e => Number(e.isdir) === 1 && dayKey(e.server_filename) && e.path === '/CoreShield/' + e.server_filename);
+            const sorted = dates.sort((a,b) => dayKey(b.server_filename).localeCompare(dayKey(a.server_filename)));
+            let valid = null;
+            for (const folder of sorted) {
+              if (hasPair(await listAll(app, folder.path), folder.server_filename)) { valid = folder; break; }
+            }
+            if (!valid) throw new Error('nenhum backup completo encontrado');
+            report('RETENTION_EXISTING_BACKUP_OK=' + valid.path);
+            const result = await retention({
+              app, uploader: { deleteFiles() { throw new Error('exclusao proibida no teste'); } },
+              date: valid.server_filename, priorBackup: true, today: valid.server_filename, report
+            });
+            if (result !== 'SKIP_ALREADY_BACKED_UP') throw new Error('proteção diaria falhou');
+            report('RETENTION_SAME_DAY_GUARD_OK');
+            const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+              timeZone: 'America/Fortaleza', day: '2-digit', month: '2-digit', year: 'numeric'
+            }).formatToParts(new Date()).map(p => [p.type,p.value]));
+            const today = parts.day + '-' + parts.month + '-' + parts.year;
+            const candidate = oldestFolder(folders,today);
+            report('RETENTION_CANDIDATE=' + (candidate?.path || 'NONE'));
+            report('RETENTION_TEST=OK');
+          } catch (_) {
+            report('::error::Falha na validacao de retencao; nenhuma exclusao realizada.');
+            process.exitCode = 1;
+          }
+          NODE
+
+      - name: Remove temporary data
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/coreshield-core" "$RUNNER_TEMP/coreshield-core-clone.log" "$RUNNER_TEMP/coreshield-retention-test.log"
