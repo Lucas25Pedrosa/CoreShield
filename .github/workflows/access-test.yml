@@ -1,0 +1,75 @@
+name: CoreShield Access Test
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  test-access:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+      GIT_TERMINAL_PROMPT: "0"
+    steps:
+      - name: Validate backup token and Git access
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::error::BACKUP_TOKEN ausente."
+            exit 1
+          fi
+
+          gh api user --jq '.login' >/dev/null
+          gh auth setup-git --hostname github.com
+
+          repos=(
+            appstore-telegram-monitor
+            appstore-telegram-core
+            ipa-tweak-bot
+            Bot-Injector-Core
+            ipa-r2-automation
+            ipa-r2-core
+            ipa-shared-config-core
+            CoreShield
+          )
+
+          passed=0
+          failed=0
+          {
+            echo '## CoreShield — Teste de acesso'
+            echo ''
+            echo '| Repositório | API | Git |'
+            echo '|---|---|---|'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for repo in "${repos[@]}"; do
+            full="Lucas25Pedrosa/$repo"
+            api="Falha"
+            git_status="Falha"
+            if gh api "repos/$full" --jq '.full_name' >/dev/null; then
+              api="OK"
+            fi
+            if git ls-remote --exit-code "https://github.com/$full.git" HEAD >/dev/null; then
+              git_status="OK"
+            fi
+
+            printf '| %s | %s | %s |\n' "$repo" "$api" "$git_status" >> "$GITHUB_STEP_SUMMARY"
+
+            if [[ "$api" == "OK" && "$git_status" == "OK" ]]; then
+              passed=$((passed + 1))
+              echo "OK: $full"
+            else
+              failed=$((failed + 1))
+              echo "::error::Falha de acesso a $full (API: $api; Git: $git_status)"
+            fi
+          done
+
+          printf '\n**Resultado: %s/%s repositórios acessíveis.**\n' "$passed" "${#repos[@]}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Resultado: $passed/${#repos[@]} repositórios acessíveis."
+          if (( failed > 0 )); then
+            exit 1
+          fi
