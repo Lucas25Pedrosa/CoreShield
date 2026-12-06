@@ -35,6 +35,7 @@ jobs:
             ipa-r2-core
             ipa-shared-config-core
             CoreShield
+            CoreShield-Core
           )
 
           passed=0
