@@ -65,8 +65,9 @@ jobs:
           e = os.environ
           if not re.fullmatch(r'tg-\d{1,20}', e['REQUEST_ID']):
               raise SystemExit('Invalid request identifier')
-          if not e.get('CALLBACK_SECRET'):
-              raise SystemExit('::error::CALLBACK_SECRET missing in CoreShield')
+          secret = e.get('CALLBACK_SECRET', '').strip()
+          if not re.fullmatch(r'[0-9a-fA-F]{64}', secret):
+              raise SystemExit('::error::CALLBACK_SECRET must be a 64-character hexadecimal key')
           state = e.get('SESSION_STATE')
           if e.get('SESSION_OUTCOME') != 'success' or state not in ('valid','invalid','error'):
               state = 'error'
@@ -75,12 +76,18 @@ jobs:
           try:
               req = urllib.request.Request('https://coreshield-bot.f8s79jzkbk.workers.dev/callback',
                   data=json.dumps(data).encode(), headers={'Content-Type':'application/json',
-                  'X-CoreShield-Secret':e['CALLBACK_SECRET']}, method='POST')
+                  'X-CoreShield-Secret':secret, 'User-Agent':'CoreShield-GitHub-Actions/1.0', 'Accept':'application/json'}, method='POST')
               with urllib.request.urlopen(req, timeout=90) as resp:
                   if not json.load(resp).get('ok'):
                       raise ValueError('callback rejected')
           except urllib.error.HTTPError as exc:
-              raise SystemExit(f'::error::Status callback HTTP {exc.code}')
+              body = exc.read(8192)
+              try:
+                  payload = json.loads(body)
+                  origin = 'Worker JSON rejection' if payload == {'ok': False} else 'Other JSON response'
+              except (ValueError, UnicodeError):
+                  origin = 'Cloudflare HTML challenge/block' if 'html' in exc.headers.get('Content-Type','').lower() else 'Non-JSON response'
+              raise SystemExit(f'::error::Status callback HTTP {exc.code}; {origin}')
           except urllib.error.URLError:
               raise SystemExit('::error::Status callback connection failed')
           except Exception:
