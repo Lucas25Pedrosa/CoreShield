@@ -1,0 +1,87 @@
+name: CoreShield - Bot Session Check
+
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: Telegram request identifier
+        required: true
+        type: string
+      temporary_message_id:
+        description: Telegram acknowledgement identifier
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  check:
+    if: github.repository == 'Lucas25Pedrosa/CoreShield' && github.ref == 'refs/heads/main' && github.actor == 'Lucas25Pedrosa'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Fetch private core
+        env:
+          GH_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          GIT_TERMINAL_PROMPT: "0"
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          gh auth setup-git --hostname github.com
+          git clone --quiet --depth 1 --branch main https://github.com/Lucas25Pedrosa/CoreShield-Core.git "$RUNNER_TEMP/coreshield-core" > "$RUNNER_TEMP/coreshield-core-clone.log" 2>&1 || { echo "::error::Falha ao obter CoreShield-Core."; exit 1; }
+
+      - name: Install TeraBox client
+        working-directory: ${{ runner.temp }}/coreshield-core
+        run: npm install --no-save --ignore-scripts terabox-api@2.9.5
+
+      - name: Check live TeraBox session
+        id: session
+        env:
+          TERABOX_SESSION_B64: ${{ secrets.TERABOX_SESSION_B64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          log="$RUNNER_TEMP/coreshield-session-private.log"
+          trap 'rm -f -- "$log"' EXIT
+          node "$RUNNER_TEMP/coreshield-core/scripts/bot-session-check.mjs" 3>&1 >"$log" 2>&1
+
+      - name: Deliver authenticated status callback
+        if: always()
+        env:
+          CALLBACK_SECRET: ${{ secrets.CALLBACK_SECRET }}
+          REQUEST_ID: ${{ inputs.request_id }}
+          SESSION_STATE: ${{ steps.session.outputs.session_state }}
+          SESSION_OUTCOME: ${{ steps.session.outcome }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, re, datetime, urllib.request
+          e = os.environ
+          if not re.fullmatch(r'tg-\d{1,20}', e['REQUEST_ID']):
+              raise SystemExit('Invalid request identifier')
+          state = e.get('SESSION_STATE')
+          if e.get('SESSION_OUTCOME') != 'success' or state not in ('valid','invalid','error'):
+              state = 'error'
+          data = dict(kind='status', request_id=e['REQUEST_ID'], state=state,
+                      checked_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+          try:
+              req = urllib.request.Request('https://coreshield-bot.f8s79jzkbk.workers.dev/callback',
+                  data=json.dumps(data).encode(), headers={'Content-Type':'application/json',
+                  'X-CoreShield-Secret':e['CALLBACK_SECRET']}, method='POST')
+              with urllib.request.urlopen(req, timeout=90) as resp:
+                  if not json.load(resp).get('ok'):
+                      raise ValueError('callback rejected')
+          except Exception:
+              raise SystemExit('::error::Status callback could not be confirmed')
+          print('STATUS_CALLBACK=OK')
+          PY
+
+      - name: Remove temporary data
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/coreshield-core" "$RUNNER_TEMP/coreshield-core-clone.log" "$RUNNER_TEMP/coreshield-session-private.log"
